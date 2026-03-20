@@ -123,7 +123,9 @@ if __name__ == "__main__":
     parser.add_argument("--collapse", type=str, default="auto", help="Collapse for removing RoPE, int or auto")
     parser.add_argument("--qk-mqa-dim", type=int, default=64, help="")
     parser.add_argument("--q-lora-rank", type=int, help="")
+    # r_kv ************************************************************* 
     parser.add_argument("--kv-lora-rank", type=int, default=512, help="")
+    # ******************************************************************
     parser.add_argument("--balance-kv-ratio", type=float, default=1, help="")
     parser.add_argument("--use-qkv-norm", action='store_true', default=False, help="")
     parser.add_argument("--deepseek-style", action='store_true', default=False, help="Use deepseek style modeling / configuration files from transformers.")

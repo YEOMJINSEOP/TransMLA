@@ -53,7 +53,9 @@ class PartialRope(nn.Module):
         self.num_attention_heads = self_attn.config.num_attention_heads
         self.head_dim = self_attn.head_dim
         self.num_key_value_heads = self_attn.config.num_key_value_heads
+        # **********************************************************************
         self.latent_dim = self.num_key_value_heads * self.head_dim
+        # **********************************************************************
         self.attention_dropout = self_attn.attention_dropout
         self.rope_head = rope_head
         self.collapse = collapse
@@ -72,21 +74,69 @@ class PartialRope(nn.Module):
             self.rotate_k_up_proj(Rk, freqfold=freqfold)
             
     def _insert_kv_up_proj(self):
-        self.k_up_proj = nn.Linear(self.latent_dim, self.hidden_size, bias=False, dtype=self.k_proj.weight.dtype, device=self.k_proj.weight.device)
-        self.v_up_proj = nn.Linear(self.latent_dim, self.hidden_size, bias=False, dtype=self.v_proj.weight.dtype, device=self.v_proj.weight.device)
+        # self.latent_dim = self.num_key_value_heads * self.head_dim
+        self.k_up_proj = nn.Linear(
+            self.latent_dim, 
+            self.hidden_size, 
+            bias=False, 
+            dtype=self.k_proj.weight.dtype, 
+            device=self.k_proj.weight.device
+        )
+        self.v_up_proj = nn.Linear(
+            self.latent_dim, 
+            self.hidden_size, 
+            bias=False, 
+            dtype=self.v_proj.weight.dtype, 
+            device=self.v_proj.weight.device
+        )
         kv_groups = self.num_attention_heads // self.num_key_value_heads
-        k_up_eye = torch.eye(self.latent_dim, dtype=self.k_proj.weight.dtype, device=self.k_proj.weight.device)
-        v_up_eye = torch.eye(self.latent_dim, dtype=self.v_proj.weight.dtype, device=self.v_proj.weight.device)
-        k_up_eye = k_up_eye.reshape(self.num_key_value_heads, self.head_dim, self.latent_dim)
-        v_up_eye = v_up_eye.reshape(self.num_key_value_heads, self.head_dim, self.latent_dim)
-        self.k_up_proj.weight.data = torch.stack([k_up_eye]*kv_groups,dim=1).reshape(-1, self.latent_dim).contiguous()
-        self.v_up_proj.weight.data = torch.stack([v_up_eye]*kv_groups,dim=1).reshape(-1, self.latent_dim).contiguous()
+        # k_up_eye = I_{gd} ∈ R^{gd × gd}
+        k_up_eye = torch.eye(
+            self.latent_dim, 
+            dtype=self.k_proj.weight.dtype, 
+            device=self.k_proj.weight.device
+        ) # (latent_dim, latent_dim) = (gd, gd)
+        v_up_eye = torch.eye(
+            self.latent_dim, 
+            dtype=self.v_proj.weight.dtype, 
+            device=self.v_proj.weight.device
+        )
+        # Step 1. I_{gd}를 g개의 (d × gd) 블록으로 분할
+        # k_up_eye = k_up_eye.reshape(g, d, gd) 
+        # 각 block j는 block[j] = I_{gd}[jd: (j+1)d, :]  shape: (d, gd)
+        # 이게 KV group j에 속하는 
+        k_up_eye = k_up_eye.reshape(
+            self.num_key_value_heads, 
+            self.head_dim, 
+            self.latent_dim
+        ) # (num_key_value_heads, head_dim, latent_dim) = (g, d, gd)
+        v_up_eye = v_up_eye.reshape(
+            self.num_key_value_heads, 
+            self.head_dim, 
+            self.latent_dim
+        )
+        
+        # Step 2. 
+        self.k_up_proj.weight.data = torch.stack(
+            [k_up_eye]*kv_groups,
+            dim=1
+        ).reshape(-1, self.latent_dim).contiguous()
+        # (g, kv_groups, d, gd) => (g * kv_groups * d, gd)
+        
+        self.v_up_proj.weight.data = torch.stack(
+            [v_up_eye]*kv_groups,
+        dim=1).reshape(-1, self.latent_dim).contiguous()
+        
+        # V head representation을 Q head 수만큼 identity로 복제하는 projection을 만드는 코드
 
     @torch.no_grad()
     def joint_complex_pca(self, Z: list[torch.Tensor], freqfold: int = 1) -> torch.Tensor:
         dtype = self.k_proj.weight.dtype
         eigen_vecs = []
         for i in range(self.head_dim//2//freqfold):
+            # ex: Qwen2.5-7B 기준 (g=4, d=128, freqfold=4, collapse=2)
+            # range(128/2/4) = range(16)
+            # head_dim=128에는 64개 주파수가 있고, freqfold=4로 인접 4개 주파수를 묶으면 16개 주파수 그룹이 됩니다. 각 그룹마다 독립적으로 PCA를 수행합니다.
             H = None
             for Z_batch in Z:
                 b,n,d = Z_batch.shape
@@ -164,7 +214,14 @@ class PartialRope(nn.Module):
         value_states = value_states.view(bsz, 1, q_len, self.latent_dim)
 
         cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos[:,:,::self.collapse], sin[:,:,::self.collapse], self.rope_head)
+        # rope, nope split
+        query_states, key_states = apply_rotary_pos_emb(
+            query_states, 
+            key_states, 
+            cos[:,:,::self.collapse], 
+            sin[:,:,::self.collapse], 
+            self.rope_head
+        )
         
         if past_key_value is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}  # Specific to RoPE models
@@ -220,7 +277,13 @@ def partial_rope(model, tokenizer, train_loader, test_loader, **kwargs):
 
     if freqfold != "auto":
         freqfold = int(freqfold)
-        return partial_rope_freqfold(model, ori_qkv_outputs, test_loader, freqfold, collapse)[0]
+        return partial_rope_freqfold(
+            model, 
+            ori_qkv_outputs, 
+            test_loader, 
+            freqfold, 
+            collapse
+        )[0]
     else:
         assert test_loader is not None, "test_loader is required for auto freqfold detection"
         device = model.device
